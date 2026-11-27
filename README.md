@@ -93,3 +93,83 @@ joint.steps[0].roots       # ('a', 'b')
 joint.steps[0].peak_bytes  # 23
 joint.apply_next()
 ```
+
+## 三卷离线恢复包
+
+`Catalog.prepare_recovery_bundle(existing, profiles, *, volume_limits, extra_limit)`
+在本地目录内把发行版整份分装到三卷。`existing` 给出每卷已有的 `(name, version)`
+坐标（原样保留、不可移动），`profiles` 是若干份互不合并求解的根配方；返回卷名到
+`Release` 元组的字典，元组自带依赖声明与资源字节，可脱离原目录单独交付。分装保证
+三卷齐备与任意一卷缺席时，剩余两卷的并集都能为每份配方解出完整闭包。补写只按新增
+副本的资源字节计费，已有副本只占卷容量；无合法分装时抛 `Conflict`，且不改动目录与入参。
+
+工位端 `Runtime.install_from_volumes(volumes, roots)` 只以到场卷为来源：同坐标内容
+一致的副本合并，资源字节或依赖声明不一致则整次拒绝（`ValueError`）。闭包完整解析成功
+后才替换活动环境，无解抛 `Conflict`；两类失败都保留调用前的活动版本与字节。
+
+下面的演练中 renderer 1/2 各 2 字节，codec 1/2/3 分别为 4/5/1 字节，tables 1 为 1 字节。
+renderer 1 允许 codec 1 或 2，renderer 2 只要 codec 3；codec 1 与 tables 1 互相精确依赖。
+A 卷已有 renderer 1、codec 1、tables 1，B 卷已有 renderer 2、codec 2，C 卷已有 codec 3，
+容量上限分别为 10、9、6 字节。
+
+```python
+from packages import Catalog, Conflict, Need, Release, Runtime
+
+catalog = Catalog([
+    Release("renderer", 1, b"r1", (Need("codec", 1, 3),)),
+    Release("renderer", 2, b"r2", (Need("codec", 3, 4),)),
+    Release("codec", 1, b"c1x1", (Need("tables", 1, 2),)),
+    Release("codec", 2, b"c2xxx", ()),
+    Release("codec", 3, b"3", ()),
+    Release("tables", 1, b"t", (Need("codec", 1, 2),)),
+])
+existing = {
+    "a": [("renderer", 1), ("codec", 1), ("tables", 1)],
+    "b": [("renderer", 2), ("codec", 2)],
+    "c": [("codec", 3)],
+}
+profiles = [[Need("renderer", 1, 2)], [Need("renderer", 2, 3)]]
+limits = {"a": 10, "b": 9, "c": 6}
+
+# 五字节补写：新增 codec3 到 A、renderer2 到 A、renderer1 到 B（1+2+2）。
+bundle = catalog.prepare_recovery_bundle(
+    existing, profiles, volume_limits=limits, extra_limit=5
+)
+try:
+    catalog.prepare_recovery_bundle(
+        existing, profiles, volume_limits=limits, extra_limit=4
+    )
+except Conflict:
+    pass  # 四字节无法覆盖任意一卷缺席
+
+def field(missing):
+    return {v: rels for v, rels in bundle.items() if v != missing}
+
+# 三卷齐备：renderer 1 选 codec 2。
+runtime = Runtime()
+runtime.install_from_volumes(field(None), [Need("renderer", 1, 2)])
+runtime.read("codec")   # b'c2xxx'
+
+# 只拿掉 B 卷：renderer 1 改走 codec 1，并能读到环上的 tables 1。
+runtime = Runtime()
+runtime.install_from_volumes(field("b"), [Need("renderer", 1, 2)])
+runtime.read("codec")   # b'c1x1'
+runtime.read("tables")  # b't'
+
+# 同一少卷条件下 renderer 2 仍读到 codec 3。
+runtime = Runtime()
+runtime.install_from_volumes(field("b"), [Need("renderer", 2, 3)])
+runtime.read("codec")   # b'3'
+
+# 补写额度提到十字节后，可额外把 codec 2 镜像到 C 卷；B 卷缺席时 renderer 1
+# 依旧选中 codec 2（C 卷容量 1+5=6，未超上限）。
+codec2 = next(r for r in bundle["b"] if (r.name, r.version) == ("codec", 2))
+redundant = dict(bundle)
+redundant["c"] = bundle["c"] + (codec2,)
+runtime = Runtime()
+runtime.install_from_volumes(
+    {"a": redundant["a"], "c": redundant["c"]}, [Need("renderer", 1, 2)]
+)
+runtime.read("codec")   # b'c2xxx'
+```
+

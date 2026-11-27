@@ -1,5 +1,5 @@
 """Resolve a local catalog, then switch a runtime's resource environment."""
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import combinations, product
 from types import MappingProxyType
@@ -97,6 +97,195 @@ class Catalog:
         if result is None:
             raise Conflict("no compatible dependency closure")
         return MappingProxyType(result)
+
+    def prepare_recovery_bundle(self, existing, profiles, *, volume_limits, extra_limit):
+        if not isinstance(existing, Mapping) or not isinstance(volume_limits, Mapping):
+            raise ValueError("existing and volume_limits must be mappings")
+
+        volume_names = tuple(sorted(existing.keys()))
+        if len(volume_names) != 3:
+            raise ValueError("a recovery bundle uses exactly three volumes")
+        for name in volume_names:
+            _name(name)
+        if set(volume_limits.keys()) != set(volume_names):
+            raise ValueError("volume_limits keys must match existing volume names")
+        for value in volume_limits.values():
+            if type(value) is not int or value < 0:
+                raise ValueError("volume limits must be non-negative integers")
+        if type(extra_limit) is not int or extra_limit < 0:
+            raise ValueError("extra_limit must be a non-negative integer")
+
+        if not isinstance(profiles, Sequence) or isinstance(profiles, (str, bytes)):
+            raise ValueError("profiles must be a sequence of need sequences")
+        if not 1 <= len(profiles) <= 6:
+            raise ValueError("between one and six profiles are supported")
+        for profile in profiles:
+            if not isinstance(profile, Sequence) or isinstance(profile, (str, bytes)):
+                raise ValueError("each profile must be a sequence of needs")
+            if not 1 <= len(profile) <= 6 or not all(
+                    isinstance(need, Need) for need in profile):
+                raise ValueError("each profile needs one to six root constraints")
+
+        if len(_catalog_coordinates(self)) > _MAX_CATALOG_NAMES:
+            raise ValueError("catalog contains too many releases")
+        for releases in self._index.values():
+            for release in releases:
+                if len(release.resource) > _MAX_RESOURCE_BYTES:
+                    raise ValueError("resource exceeds 1 MiB")
+
+        coordinates = _catalog_coordinates(self)
+        placed = {name: {} for name in volume_names}
+        for volume_name in volume_names:
+            entries = existing[volume_name]
+            if not isinstance(entries, Sequence) or isinstance(entries, (str, bytes)):
+                raise ValueError("existing entries must be coordinate sequences")
+            for coordinate in entries:
+                if (not isinstance(coordinate, tuple) or len(coordinate) != 2
+                        or type(coordinate[0]) is not str or type(coordinate[1]) is not int):
+                    raise ValueError("existing coordinates must be (name, version) tuples")
+                release = coordinates.get(coordinate)
+                if release is None:
+                    raise ValueError(f"unknown release: {coordinate[0]} {coordinate[1]}")
+                if coordinate in placed[volume_name]:
+                    raise ValueError(f"duplicate release on a volume: {coordinate}")
+                placed[volume_name][coordinate] = release
+
+        # Existing material already over a volume's final capacity is unsolvable.
+        for volume_name in volume_names:
+            used = sum(len(release.resource)
+                       for release in placed[volume_name].values())
+            if used > volume_limits[volume_name]:
+                raise Conflict("existing material exceeds a volume limit")
+
+        # Every profile must be independently satisfiable from the full catalog.
+        profile_closures = []
+        for profile in profiles:
+            closures = _enumerate_closures(self, tuple(profile))
+            if not closures:
+                raise Conflict("a profile has no compatible closure in the catalog")
+            profile_closures.append(closures)
+
+        needed_releases = {}
+        for closures in profile_closures:
+            for closure in closures:
+                for release in closure.values():
+                    needed_releases[(release.name, release.version)] = release
+        # Releases that never appear in any reachable closure are dead weight and
+        # are never written onto the bundle.
+        candidate_releases = sorted(
+            needed_releases.values(),
+            key=lambda release: (-len(release.resource), release.name, release.version),
+        )
+        # Larger releases are placed first so capacity pruning bites early.
+        index_of = {(release.name, release.version): i
+                    for i, release in enumerate(candidate_releases)}
+        volume_bits = {name: 1 << i for i, name in enumerate(volume_names)}
+        full_present = (1 << len(volume_names)) - 1
+
+        # Scenario 0 has all volumes present; each other scenario omits one.
+        scenario_masks = [full_present]
+        for bit in sorted(volume_bits.values()):
+            scenario_masks.append(full_present ^ bit)
+
+        # Releases involved in each scenario, sorted by search position so a
+        # scenario becomes decidable as soon as its last release is assigned.
+        scenario_releases = []
+        for scenario in scenario_masks:
+            positions = set()
+            for closures in profile_closures:
+                for closure in closures:
+                    for name in closure:
+                        positions.add(index_of[(name, closure[name].version)])
+            scenario_releases.append((scenario, sorted(positions)))
+
+        def decidable_scenarios(partial_masks, upto):
+            for scenario, positions in scenario_releases:
+                if upto >= positions[-1] and all(
+                        position in partial_masks for position in positions):
+                    yield scenario
+
+        def scenario_satisfied(scenario, partial_masks):
+            for closures in profile_closures:
+                if any(
+                        all(partial_masks[index_of[(name, closure[name].version)]] & scenario
+                            for name in closure)
+                        for closure in closures):
+                    continue
+                return False
+            return True
+
+        used_bytes = {
+            name: sum(len(release.resource) for release in placed[name].values())
+            for name in volume_names
+        }
+        limits = volume_limits
+
+        def search(position, assignment, extra_spent):
+            if position == len(candidate_releases):
+                return assignment
+            release = candidate_releases[position]
+            coordinate = (release.name, release.version)
+            size = len(release.resource)
+            already_on = 0
+            for i, name in enumerate(volume_names):
+                if coordinate in placed[name]:
+                    already_on |= 1 << i
+
+            options = []
+            for mask in range(full_present + 1):
+                if mask & already_on != already_on:
+                    continue
+                added = mask & ~already_on
+                cost = bin(added).count("1") * size
+                if extra_spent + cost > extra_limit:
+                    continue
+                # used_bytes already carries every existing copy, including this
+                # release's home volumes, so only genuinely new copies add bytes.
+                over_capacity = False
+                for i, name in enumerate(volume_names):
+                    if added & (1 << i) and used_bytes[name] + size > limits[name]:
+                        over_capacity = True
+                        break
+                if over_capacity:
+                    continue
+                options.append((bin(mask).count("1"), bin(added).count("1"), mask, added, cost))
+            # Fewer total copies, then fewer new copies is a deterministic order;
+            # any legal placement is acceptable, this is not an optimum search.
+            options.sort()
+
+            for _, _, mask, added, cost in options:
+                for i, name in enumerate(volume_names):
+                    if added & (1 << i):
+                        used_bytes[name] += size
+                assignment[position] = mask
+                prefix_ok = all(
+                    scenario_satisfied(scenario, assignment)
+                    for scenario in decidable_scenarios(assignment, position)
+                )
+                if prefix_ok:
+                    result = search(position + 1, assignment, extra_spent + cost)
+                    if result is not None:
+                        return result
+                del assignment[position]
+                for i, name in enumerate(volume_names):
+                    if added & (1 << i):
+                        used_bytes[name] -= size
+            return None
+
+        assignment = search(0, {}, 0)
+        if assignment is None:
+            raise Conflict("no volume placement survives every single-volume loss")
+
+        bundle = {}
+        for i, name in enumerate(volume_names):
+            entries = dict(placed[name])
+            for position, release in enumerate(candidate_releases):
+                if assignment[position] & (1 << i):
+                    entries[(release.name, release.version)] = release
+            bundle[name] = tuple(
+                entries[key] for key in sorted(entries)
+            )
+        return bundle
 
 
 def _catalog_coordinates(catalog):
@@ -390,6 +579,48 @@ class Runtime:
 
     def install(self, catalog, roots):
         resolved = catalog.resolve(roots)
+        self._installed = resolved
+        return self.versions()
+
+    def install_from_volumes(self, volumes, roots):
+        if not isinstance(volumes, Mapping):
+            raise ValueError("volumes must be a mapping of volume names to releases")
+        if len(volumes) > 3:
+            raise ValueError("at most three volumes are supported")
+        for volume_name in volumes:
+            _name(volume_name)
+        if not isinstance(roots, Sequence) or isinstance(roots, (str, bytes)):
+            raise ValueError("roots must be a sequence of needs")
+        if not all(isinstance(need, Need) for need in roots):
+            raise ValueError("roots must contain Need constraints")
+
+        # Merge identical copies first; any coordinate whose copies disagree on
+        # resource bytes or dependency declarations rejects the whole load.
+        merged = {}
+        for volume_name in sorted(volumes):
+            releases = volumes[volume_name]
+            if not isinstance(releases, tuple):
+                raise ValueError("each volume must hold a tuple of releases")
+            seen_on_volume = set()
+            for release in releases:
+                if not isinstance(release, Release):
+                    raise ValueError("volumes may only contain Release entries")
+                coordinate = (release.name, release.version)
+                if coordinate in seen_on_volume:
+                    raise ValueError(f"duplicate release on a volume: {coordinate}")
+                seen_on_volume.add(coordinate)
+                previous = merged.get(coordinate)
+                if previous is not None and (
+                        previous.resource != release.resource
+                        or previous.dependencies != release.dependencies):
+                    raise ValueError(
+                        f"inconsistent copies of {release.name} {release.version} "
+                        "across volumes"
+                    )
+                merged.setdefault(coordinate, release)
+
+        catalog = Catalog(merged.values())
+        resolved = catalog.resolve(tuple(roots))
         self._installed = resolved
         return self.versions()
 
