@@ -16,6 +16,62 @@ python3 demo.py
 自制样例中单独安装 renderer 选择版本 2；加入 legacy 后共同依赖降到 font 1。
 强装 renderer 2 被拒，实际读取仍是 `b'font-legacy'`。
 
+## 快慢插件共享有界 Fan-out
+
+两个插件可以用不同消费者标识打开同一个已安装包。会话只在 `read_next` 读到前沿时
+调用一次 `pull(release, index)`，不会预读；打开时绑定当前活动的 `Release`，之后
+同包同版本但资源不同的安装不会改变旧会话收到的发行版。
+
+```python
+from packages import Catalog, Need, Release, Runtime
+
+runtime = Runtime()
+runtime.install(
+    Catalog([Release("renderer", 1, b"installed-resource")]),
+    [Need("renderer", 1, 2)],
+)
+blocks = [b"block-0", b"block-1", b"block-2", b"block-3"]
+
+def pull(release, index):
+    print("pull", release.name, release.version, index)
+    return blocks[index]
+
+def replay(release, index):
+    # 仅当解码源能回到任意已拉取块、并返回相同字节时提供。
+    return blocks[index]
+
+fanout = runtime.open_fanout(
+    "renderer",
+    ("fast-plugin", "slow-plugin"),
+    block_count=len(blocks),
+    pull=pull,
+    hot_blocks=1,
+    replay=replay,       # 可回读的源让快插件不必等待慢插件
+)
+
+for index in range(len(blocks)):
+    assert fanout.read_next("fast-plugin") == blocks[index]
+
+# 此时 Runtime 即使安装同版本、不同字节的 renderer，慢插件仍读完旧 Release。
+for index in range(len(blocks)):
+    assert fanout.read_next("slow-plugin") == blocks[index]
+
+fanout.close("fast-plugin")
+fanout.close("slow-plugin")
+```
+
+如果源是一次性、不能回到旧位置：
+
+- 能安全重取旧块时提供 `replay`。驻留槽中的落后块可被淘汰，慢消费者读取时再用
+  绑定的旧 `Release` 回放；因此暂存写入失败也不会阻塞本次交付。
+- 不能重放、但有会话专用本地后端时提供 `spill` 和 `spill_blocks`。后端实现
+  `put(index, data)`、`get(index)`、`drop(index)`；运行时保证其后端块数不超过
+  `spill_blocks`，并在所有消费者不再需要该块时调用 `drop`。必要写入失败且没有
+  其他保留路径时抛 `FanoutSpillError`，修复后端后重试同一个 `read_next` 即可。
+- 两者都没有时，把 `hot_blocks` 设为能覆盖最快/最慢消费者差距的槽数。槽位不足会在
+  拉取新块前抛 `FanoutBlocked`；让慢消费者读掉一块或调用 `close` 释放槽位后，重试
+  同一个 `read_next`。
+
 ## 分批离线迁移
 
 `Runtime.plan_migration(catalog, before, after, byte_limit=..., batch_limit=...)`

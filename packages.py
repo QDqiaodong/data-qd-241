@@ -17,6 +17,14 @@ class StaleMigration(RuntimeError):
     """The active closure changed after the migration plan was prepared."""
 
 
+class FanoutBlocked(RuntimeError):
+    """Retention capacity cannot cover every consumer's lag."""
+
+
+class FanoutSpillError(RuntimeError):
+    """A required spill write failed and no replay path is available."""
+
+
 _MIB = 1024 * 1024
 _MAX_TOP_LEVEL = 4
 _MAX_CATALOG_NAMES = 8
@@ -32,6 +40,61 @@ def _name(value):
 
 def _positive_int(value):
     return type(value) is int and value > 0
+
+
+def _bounded_int(value, low, high, label):
+    # ``type(...) is int`` deliberately rejects bool, even though bool is an int
+    # subclass.
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError(f"{label} must be an integer from {low} to {high}")
+    return value
+
+
+def _validate_fanout_consumers(consumers):
+    if isinstance(consumers, (str, bytes)):
+        raise ValueError("consumers must be a collection of non-empty strings")
+    try:
+        consumer_ids = tuple(consumers)
+    except TypeError as exc:
+        raise ValueError("consumers must be a collection of non-empty strings") from exc
+
+    if not 1 <= len(consumer_ids) <= 8:
+        raise ValueError("a fanout session supports one to eight consumers")
+    seen = set()
+    for consumer_id in consumer_ids:
+        if type(consumer_id) is not str or not consumer_id:
+            raise ValueError("consumer identifiers must be non-empty strings")
+        if consumer_id in seen:
+            raise ValueError("consumer identifiers must be distinct")
+        seen.add(consumer_id)
+    return consumer_ids
+
+
+def _validate_fanout_arguments(
+    consumers,
+    block_count,
+    pull,
+    hot_blocks,
+    replay,
+    spill,
+    spill_blocks,
+):
+    consumer_ids = _validate_fanout_consumers(consumers)
+    _bounded_int(block_count, 0, 4096, "block_count")
+    _bounded_int(hot_blocks, 1, 64, "hot_blocks")
+    _bounded_int(spill_blocks, 0, 4096, "spill_blocks")
+    if not callable(pull):
+        raise ValueError("pull must be callable")
+    if replay is not None and not callable(replay):
+        raise ValueError("replay must be callable or None")
+    if spill is None:
+        if spill_blocks != 0:
+            raise ValueError("spill_blocks must be zero when no spill backend is supplied")
+    else:
+        for method_name in ("put", "get", "drop"):
+            if not callable(getattr(spill, method_name, None)):
+                raise ValueError(f"spill must provide a callable {method_name} method")
+    return consumer_ids
 
 
 @dataclass(frozen=True)
@@ -571,6 +634,212 @@ class MigrationPlan:
         return self._runtime.versions()
 
 
+class FanoutSession:
+    """Bounded, multi-consumer delivery for one installed release.
+
+    A session has no background activity: pulls happen only inside a consumer's
+    ``read_next`` call.  Retained decoded blocks live either in ``_hot`` or in
+    the caller-owned spill backend.  A block absent from both is recoverable
+    only through ``replay``.
+    """
+
+    __slots__ = (
+        "_release", "_consumer_ids", "_positions", "_closed",
+        "_block_count", "_pull", "_replay", "_hot_blocks",
+        "_spill_blocks", "_spill", "_frontier", "_hot", "_spilled",
+    )
+
+    def __init__(
+        self,
+        release,
+        consumers,
+        *,
+        block_count,
+        pull,
+        hot_blocks,
+        replay=None,
+        spill=None,
+        spill_blocks=0,
+    ):
+        consumer_ids = _validate_fanout_arguments(
+            consumers, block_count, pull, hot_blocks, replay, spill, spill_blocks
+        )
+
+        self._release = release
+        self._consumer_ids = consumer_ids
+        self._positions = {consumer_id: 0 for consumer_id in consumer_ids}
+        self._closed = set()
+        self._block_count = block_count
+        self._pull = pull
+        self._replay = replay
+        self._hot_blocks = hot_blocks
+        self._spill_blocks = spill_blocks
+        self._spill = spill
+        self._frontier = 0
+        self._hot = {}
+        self._spilled = set()
+
+    @property
+    def release(self):
+        """The release bound when the session was opened."""
+        return self._release
+
+    def _known_consumer(self, consumer):
+        try:
+            known = consumer in self._positions
+        except TypeError:
+            raise KeyError(consumer) from None
+        if not known:
+            raise KeyError(consumer)
+        return consumer
+
+    def _require_open_consumer(self, consumer):
+        consumer = self._known_consumer(consumer)
+        if consumer in self._closed:
+            raise KeyError(consumer)
+        return consumer
+
+    def _needed_threshold(self):
+        positions = [
+            position
+            for consumer_id, position in self._positions.items()
+            if consumer_id not in self._closed and position < self._block_count
+        ]
+        return min(positions, default=self._block_count)
+
+    def _release_unneeded(self):
+        threshold = self._needed_threshold()
+
+        for index in list(self._hot):
+            if index < threshold:
+                del self._hot[index]
+
+        for index in list(self._spilled):
+            if index < threshold:
+                # The backend contract makes drop reliable for stored blocks.
+                self._spill.drop(index)
+                self._spilled.remove(index)
+
+    def _has_other_active_consumer(self, consumer):
+        for other_id, position in self._positions.items():
+            if (other_id != consumer and other_id not in self._closed
+                    and position < self._block_count):
+                return True
+        return False
+
+    def _reserve_hot_slot(self):
+        if len(self._hot) < self._hot_blocks:
+            return
+
+        # A replayable source makes every retained block evictable: if a lagging
+        # consumer later needs it, replay can fetch that exact index again.
+        if self._replay is not None:
+            victim = min(self._hot)
+            del self._hot[victim]
+            return
+
+        retained = len(self._hot) + len(self._spilled)
+        if retained + 1 > self._hot_blocks + self._spill_blocks:
+            raise FanoutBlocked("fanout retention slots are exhausted by lagging consumers")
+        if self._spill is None or len(self._spilled) >= self._spill_blocks:
+            raise FanoutBlocked("no spill slot is available for lagging consumers")
+
+        errors = []
+        for victim in sorted(self._hot):
+            if len(self._spilled) >= self._spill_blocks:
+                break
+            data = self._hot[victim]
+            try:
+                # Keep the hot copy until put succeeds.  A failed put has no
+                # backend side effect and therefore cannot make this block
+                # unreadable.
+                self._spill.put(victim, data)
+            except OSError as exc:
+                errors.append(exc)
+                continue
+            self._spilled.add(victim)
+            del self._hot[victim]
+            return
+
+        if errors:
+            error = FanoutSpillError("spill write failed while reserving a fanout slot")
+            error.__cause__ = errors[-1]
+            raise error
+        raise FanoutBlocked("no spill slot is available for lagging consumers")
+
+    def _read_retained(self, index):
+        try:
+            return self._hot[index]
+        except KeyError:
+            pass
+
+        if index in self._spilled:
+            return self._spill.get(index)
+
+        if self._replay is not None:
+            return self._replay(self._release, index)
+
+        # Capacity planning maintains this invariant; reaching here is a bug
+        # rather than a caller-retryable capacity rejection.
+        raise FanoutBlocked(f"fanout block {index} is no longer available")
+
+    def _pull_frontier(self, consumer, index):
+        # Release anything the latest consumer movement made unnecessary before
+        # deciding whether another slot is needed.
+        self._release_unneeded()
+
+        must_retain = self._has_other_active_consumer(consumer)
+        if must_retain:
+            # All blocking and spill-write failures happen here, before pull.
+            self._reserve_hot_slot()
+
+        data = self._pull(self._release, index)
+        self._frontier = index + 1
+
+        if must_retain:
+            self._hot[index] = data
+        return data
+
+    def read_next(self, consumer):
+        consumer = self._require_open_consumer(consumer)
+        position = self._positions[consumer]
+
+        if position >= self._block_count:
+            self._release_unneeded()
+            return None
+
+        if position == self._frontier:
+            data = self._pull_frontier(consumer, position)
+        elif position < self._frontier:
+            data = self._read_retained(position)
+        else:  # pragma: no cover - guarded by the session's sequential invariant
+            raise RuntimeError("fanout consumer is ahead of the pull frontier")
+
+        # The cursor moves only after the source/backend has delivered bytes.
+        self._positions[consumer] = position + 1
+        self._release_unneeded()
+        return data
+
+    def close(self, consumer):
+        consumer = self._known_consumer(consumer)
+        if consumer in self._closed:
+            return
+        self._closed.add(consumer)
+        self._release_unneeded()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        for consumer_id in self._consumer_ids:
+            if consumer_id not in self._closed:
+                self.close(consumer_id)
+        return False
+
+
+Fanout = FanoutSession
+
+
 class Runtime:
     """Publish only complete resource environments."""
 
@@ -629,6 +898,37 @@ class Runtime:
 
     def versions(self):
         return {name: release.version for name, release in sorted(self._installed.items())}
+
+    def open_fanout(
+        self,
+        package,
+        consumers,
+        *,
+        block_count,
+        pull,
+        hot_blocks,
+        replay=None,
+        spill=None,
+        spill_blocks=0,
+    ):
+        # Validate configuration independently of the active environment so
+        # malformed options consistently raise ValueError.
+        _validate_fanout_arguments(
+            consumers, block_count, pull, hot_blocks, replay, spill, spill_blocks
+        )
+        # Bind the exact Release object currently active.  Later installs only
+        # replace Runtime._installed and never mutate this object/session.
+        release = self._installed[package]
+        return FanoutSession(
+            release,
+            consumers,
+            block_count=block_count,
+            pull=pull,
+            hot_blocks=hot_blocks,
+            replay=replay,
+            spill=spill,
+            spill_blocks=spill_blocks,
+        )
 
     def plan_migration(self, catalog, before, after, *, byte_limit, batch_limit):
         root_names = _validate_migration_arguments(
