@@ -30,6 +30,15 @@ _MAX_TOP_LEVEL = 4
 _MAX_CATALOG_NAMES = 8
 _MAX_RELEASES_PER_NAME = 3
 _MAX_RESOURCE_BYTES = _MIB
+_ADMIT_MAX_PLUGINS = 80
+_ADMIT_MAX_PLUGIN_NEEDS = 8
+_ADMIT_MAX_HOST_NEEDS = 16
+_ADMIT_MAX_CATALOG_NAMES = 160
+_ADMIT_MAX_RELEASES_PER_NAME = 4
+_ADMIT_PRIORITY_LOW = 0
+_ADMIT_PRIORITY_HIGH = 9
+# Version-assignment enumeration is only the cheaper strategy below this size.
+_ADMIT_ASSIGNMENT_LIMIT = 20000
 
 
 def _name(value):
@@ -840,6 +849,796 @@ class FanoutSession:
 Fanout = FanoutSession
 
 
+def _admit_sequence(value, label, *, nonempty=False):
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+        raise ValueError(f"{label} must be a sequence (strings and bytes are not accepted)")
+    if nonempty and not value:
+        raise ValueError(f"{label} must not be empty")
+    return tuple(value)
+
+
+def _validate_admission_arguments(catalog, required, plugins, force):
+    if not isinstance(catalog, Catalog):
+        raise ValueError("catalog must be a Catalog")
+    if len(catalog._index) > _ADMIT_MAX_CATALOG_NAMES:
+        raise ValueError("catalog contains too many package names")
+    for releases in catalog._index.values():
+        if len(releases) > _ADMIT_MAX_RELEASES_PER_NAME:
+            raise ValueError("package contains too many releases")
+
+    host_needs = _admit_sequence(required, "required")
+    if len(host_needs) > _ADMIT_MAX_HOST_NEEDS:
+        raise ValueError("the host supports at most 16 direct constraints")
+    if not all(isinstance(need, Need) for need in host_needs):
+        raise ValueError("required must contain Need constraints")
+
+    if not isinstance(plugins, Mapping):
+        raise ValueError("plugins must be a mapping of plugin IDs to (priority, needs)")
+    if len(plugins) > _ADMIT_MAX_PLUGINS:
+        raise ValueError("at most 80 plugins are supported")
+
+    plugin_specs = {}
+    for plugin_id, spec in plugins.items():
+        if type(plugin_id) is not str or not plugin_id:
+            raise ValueError("plugin identifiers must be distinct non-empty strings")
+        if not isinstance(spec, tuple) or len(spec) != 2:
+            raise ValueError("each plugin must map to a (priority, needs) tuple")
+        priority, needs = spec
+        # ``type(...) is int`` deliberately rejects bool.
+        if type(priority) is not int or not _ADMIT_PRIORITY_LOW <= priority <= _ADMIT_PRIORITY_HIGH:
+            raise ValueError("plugin priority must be an integer from 0 to 9")
+        plugin_needs = _admit_sequence(needs, f"plugin {plugin_id!r} needs", nonempty=True)
+        if len(plugin_needs) > _ADMIT_MAX_PLUGIN_NEEDS:
+            raise ValueError("a plugin supports at most 8 direct constraints")
+        if not all(isinstance(need, Need) for need in plugin_needs):
+            raise ValueError("plugin needs must contain Need constraints")
+        plugin_specs[plugin_id] = (priority, plugin_needs)
+
+    force_ids = _admit_sequence(force, "force")
+    seen = set()
+    for plugin_id in force_ids:
+        if type(plugin_id) is not str or not plugin_id:
+            raise ValueError("force identifiers must be non-empty strings")
+        if plugin_id in seen:
+            raise ValueError("force identifiers must not repeat")
+        if plugin_id not in plugin_specs:
+            raise ValueError(f"forced plugin is not registered: {plugin_id}")
+        seen.add(plugin_id)
+
+    return host_needs, plugin_specs, force_ids
+
+
+class _AdmissionPlanner:
+    """Choose the lexicographically best feasible plugin set for one catalog.
+
+    Feasibility means the host constraints and the constraints of every
+    selected plugin resolve to one shared complete closure.  Plugins are
+    indivisible: a rejected plugin injects no constraints.  The objective
+    maximizes the per-priority enabled counts from priority 0 upward, then
+    takes the smallest tuple of plugin IDs in lexicographic order.
+
+    Plugins whose transitive package-name sets never intersect live in
+    independent components: feasibility factorizes across them, so each
+    component is optimized on its own and the exponential search only ever
+    touches the plugins of one entangled component.
+    """
+
+    __slots__ = ("catalog", "host_needs", "ids", "priorities", "needs",
+                 "force_mask", "_feasible_cache", "_solve_cache",
+                 "reach", "components")
+
+    def __init__(self, catalog, host_needs, plugin_specs, force_ids):
+        self.catalog = catalog
+        self.host_needs = host_needs
+        self.ids = tuple(sorted(plugin_specs))
+        self.priorities = tuple(plugin_specs[plugin_id][0] for plugin_id in self.ids)
+        self.needs = tuple(plugin_specs[plugin_id][1] for plugin_id in self.ids)
+        self.force_mask = 0
+        for position, plugin_id in enumerate(self.ids):
+            if plugin_id in force_ids:
+                self.force_mask |= 1 << position
+        # Feasibility and component results are safe to share between the main
+        # decision and every force preview, since all of them use one catalog.
+        self._feasible_cache = {}
+        self._solve_cache = {}
+        self.reach = tuple(self._reachable_names(position)
+                           for position in range(len(self.ids)))
+        self.components = self._build_components()
+
+    def _reachable_names(self, position):
+        """All package names a plugin's constraints can pull in transitively."""
+        names = set()
+        stack = [need.name for need in self.needs[position]]
+        while stack:
+            name = stack.pop()
+            if name in names:
+                continue
+            names.add(name)
+            for release in self.catalog._index.get(name, ()):
+                for dep in release.dependencies:
+                    if dep.name not in names:
+                        stack.append(dep.name)
+        return frozenset(names)
+
+    def _build_components(self):
+        parent = list(range(len(self.ids)))
+
+        def find(index):
+            while parent[index] != index:
+                parent[index] = parent[parent[index]]
+                index = parent[index]
+            return index
+
+        owner = {}
+        for position, names in enumerate(self.reach):
+            for name in names:
+                previous = owner.get(name)
+                if previous is None:
+                    owner[name] = position
+                else:
+                    root_a, root_b = find(previous), find(position)
+                    if root_a != root_b:
+                        parent[root_b] = root_a
+
+        # The host's own transitive package names couple every component they
+        # touch, since feasibility is one global closure: a host constraint on
+        # a package name can make two otherwise independent plugins conflict.
+        host_names = set()
+        stack = [need.name for need in self.host_needs]
+        while stack:
+            name = stack.pop()
+            if name in host_names:
+                continue
+            host_names.add(name)
+            for release in self.catalog._index.get(name, ()):
+                for dep in release.dependencies:
+                    if dep.name not in host_names:
+                        stack.append(dep.name)
+
+        host_root = None
+        for position, names in enumerate(self.reach):
+            if names & host_names:
+                if host_root is None:
+                    host_root = find(position)
+                else:
+                    root_a, root_b = host_root, find(position)
+                    if root_a != root_b:
+                        parent[root_b] = root_a
+
+        groups = {}
+        for position in range(len(self.ids)):
+            groups.setdefault(find(position), []).append(position)
+        # Positions follow the sorted plugin ID order, which the tie-break uses.
+        return tuple(tuple(group) for group in groups.values())
+
+    def feasible(self, mask):
+        cached = self._feasible_cache.get(mask)
+        if cached is not None:
+            return cached
+        needs = list(self.host_needs)
+        for position in range(len(self.ids)):
+            if mask & (1 << position):
+                needs.extend(self.needs[position])
+        try:
+            self.catalog.resolve(tuple(needs))
+        except Conflict:
+            result = False
+        else:
+            result = True
+        self._feasible_cache[mask] = result
+        return result
+
+    def optimize(self):
+        """Return the bit mask of the optimal enabled plugin set."""
+        if not self.components:
+            if not self.feasible(0):
+                raise Conflict(
+                    "host constraints and forced plugins have no common closure"
+                )
+            return 0
+        result_mask = 0
+        for positions in self.components:
+            component_mask = self._solve_component(positions)
+            if component_mask is None:
+                raise Conflict(
+                    "host constraints and forced plugins have no common closure"
+                )
+            result_mask |= component_mask
+        return result_mask
+
+    def _solve_component(self, positions):
+        """Optimize one independent component; ``None`` marks an unsat force."""
+        forced_local = 0
+        for local, position in enumerate(positions):
+            if self.force_mask & (1 << position):
+                forced_local |= 1 << local
+        # The global force mask is part of the key: feasibility and therefore
+        # the optimum change when previews force an additional plugin.
+        cache_key = (positions, self.force_mask)
+        cached = self._solve_cache.get(cache_key)
+        if cached is not None:
+            return None if cached is False else cached
+
+        signature_members = {}
+        for local, position in enumerate(positions):
+            signature_members.setdefault(self.needs[position], []).append(local)
+        signature_count = len(signature_members)
+
+        # Choose the cheaper exact strategy: enumerate version assignments
+        # over the constrained package names, or search need signatures.
+        direct_names = set()
+        for position in positions:
+            for need in self.needs[position]:
+                direct_names.add(need.name)
+        direct_names = tuple(sorted(direct_names))
+        assignment_count = 1
+        use_assignments = True
+        for name in direct_names:
+            pool = self.catalog._index.get(name)
+            if not pool:
+                # A constrained name absent from the catalog cannot be pinned
+                # by any assignment; the signature resolver handles it.
+                use_assignments = False
+                break
+            assignment_count *= len(pool)
+
+        if use_assignments and assignment_count < min(
+                1 << signature_count, _ADMIT_ASSIGNMENT_LIMIT):
+            result = self._solve_by_assignments(
+                positions, forced_local, direct_names, signature_members
+            )
+        else:
+            result = self._solve_by_signatures(
+                positions, forced_local, signature_members
+            )
+        if result is None:
+            self._solve_cache[cache_key] = False
+        else:
+            self._solve_cache[cache_key] = result
+        return result
+
+    def _solve_by_assignments(self, positions, forced_local, direct_names,
+                              signature_members):
+        """Enumerate version assignments over the directly constrained names.
+
+        Each consistent assignment admits a fixed set of compatible plugins;
+        the best feasible subset of every such set is scored, and the overall
+        optimum wins.  Exponential in package names rather than plugin count.
+        """
+        size = len(positions)
+        levels = _ADMIT_PRIORITY_HIGH + 1
+        priorities = [self.priorities[position] for position in positions]
+        global_bits = [1 << position for position in positions]
+        index = self.catalog._index
+        forced_positions = tuple(local for local in range(size)
+                                 if forced_local & (1 << local))
+
+        host_need_by_name = {}
+        for need in self.host_needs:
+            if need.name in direct_names:
+                host_need_by_name.setdefault(need.name, []).append(need)
+
+        def score(chosen_local):
+            counts = [0] * levels
+            ids = []
+            for local in range(size):
+                if chosen_local & (1 << local):
+                    position = positions[local]
+                    counts[priorities[local]] += 1
+                    ids.append(self.ids[position])
+            return tuple(counts), tuple(ids)
+
+        best_key = None
+        best_mask = None
+        # The empty plugin set is a candidate whenever nothing is forced.
+        if not forced_positions and self.feasible(0):
+            best_key = (tuple([0] * levels), ())
+            best_mask = 0
+
+        # Many assignments admit the same candidate set; solve each once.
+        subset_cache = {}
+
+        for releases in product(*[index[name] for name in direct_names]):
+            versions = {name: release.version
+                        for name, release in zip(direct_names, releases)}
+            if not all(need.allows(versions[need_name])
+                       for need_name, needs in host_need_by_name.items()
+                       for need in needs):
+                continue
+
+            compatible = 0
+            for local in range(size):
+                position = positions[local]
+                if all(need.allows(versions[need.name])
+                       for need in self.needs[position]):
+                    compatible |= 1 << local
+            if not all(compatible & (1 << local) for local in forced_positions):
+                continue
+
+            # Find the best globally-feasible subset within this candidate set.
+            cached = subset_cache.get(compatible)
+            if cached is None:
+                compatible_global = 0
+                for local in range(size):
+                    if compatible & (1 << local):
+                        compatible_global |= global_bits[local]
+                if self.feasible(compatible_global):
+                    # Feasibility is monotone, so the maximal candidate set is
+                    # already the best subset for this assignment.
+                    cached = compatible
+                else:
+                    cached = self._best_feasible_subset(
+                        positions, forced_local, compatible, signature_members
+                    )
+                subset_cache[compatible] = cached
+            chosen = cached
+            if chosen is None:
+                continue
+            chosen_global = 0
+            for local in range(size):
+                if chosen & (1 << local):
+                    chosen_global |= global_bits[local]
+            key = score(chosen)
+            # The key is (priority-count vector, sorted ID tuple); the
+            # admission objective is the maximal vector, then the minimal
+            # tuple, so a greater vector or an equal vector with a smaller
+            # tuple wins.
+            if (best_key is None or key[0] > best_key[0]
+                    or (key[0] == best_key[0] and key[1] < best_key[1])):
+                best_key = key
+                best_mask = chosen_global
+
+        return best_mask
+
+    def _best_feasible_subset(self, positions, forced_local, allowed_local,
+                              signature_members):
+        """Best feasible plugin set contained in ``allowed_local``.
+
+        Runs the same two-phase objective as the signature solver, but every
+        probe must stay inside the assignment-compatible candidate set.
+        """
+        size = len(positions)
+        levels = _ADMIT_PRIORITY_HIGH + 1
+        global_bits = [1 << position for position in positions]
+        priorities = [self.priorities[position] for position in positions]
+
+        def to_global(local_mask):
+            global_mask = 0
+            for local in range(size):
+                if local_mask & (1 << local):
+                    global_mask |= global_bits[local]
+            return global_mask
+
+        def feasible_local(local_mask):
+            return self.feasible(to_global(local_mask))
+
+        allowed_sigs = set()
+        local_signature = [0] * size
+        members = {}
+        for sig_index, (signature, member_locals) in enumerate(
+                signature_members.items()):
+            members[sig_index] = member_locals
+            for local in member_locals:
+                local_signature[local] = sig_index
+                if allowed_local & (1 << local):
+                    allowed_sigs.add(sig_index)
+
+        forced_signatures = set()
+        for local in range(size):
+            if forced_local & (1 << local):
+                forced_signatures.add(local_signature[local])
+
+        representative_bit = {}
+        for sig_index, member_locals in members.items():
+            representative_bit[sig_index] = 1 << member_locals[0]
+
+        sig_cache = {}
+
+        def signature_feasible(sig_mask):
+            key = sig_mask
+            cached_result = sig_cache.get(key)
+            if cached_result is not None:
+                return cached_result
+            plugin_mask = forced_local
+            for sig_index in sig_mask:
+                plugin_mask |= representative_bit[sig_index]
+            result = feasible_local(plugin_mask)
+            sig_cache[key] = result
+            return result
+
+        # A signature is "available" when at least one allowed member has it.
+        # Forced members pin their signatures, but optional siblings remain
+        # independently selectable plugins.
+        optional_sigs = sorted(allowed_sigs)
+        forced_sig_mask = frozenset(forced_signatures)
+        if not signature_feasible(forced_sig_mask):
+            return None
+
+        # Per-priority counts from the optional (non-forced, allowed) members
+        # of each signature class.
+        optional_member_counts = {}
+        for sig_index in optional_sigs:
+            counts = [0] * levels
+            for local in members[sig_index]:
+                if (allowed_local & (1 << local)
+                        and not (forced_local & (1 << local))):
+                    counts[priorities[local]] += 1
+            optional_member_counts[sig_index] = tuple(counts)
+
+        # Only the actual forced members are guaranteed.
+        forced_vector = [0] * levels
+        for local in range(size):
+            if forced_local & (1 << local):
+                forced_vector[priorities[local]] += 1
+        forced_vector = tuple(forced_vector)
+        best_vector = forced_vector
+
+        def add(a, b):
+            return tuple(a[level] + b[level] for level in range(levels))
+
+        # Phase 1: decide which available signatures activate; activating one
+        # makes all of its optional members selectable at no feasibility cost.
+        def vector_dfs(depth, sig_mask, optional_vector):
+            nonlocal best_vector
+            bound = optional_vector
+            for sig_index in optional_sigs[depth:]:
+                bound = add(bound, optional_member_counts[sig_index])
+            upper_vector = add(forced_vector, bound)
+            if upper_vector <= best_vector:
+                return
+            if signature_feasible(sig_mask | frozenset(optional_sigs[depth:])):
+                if upper_vector > best_vector:
+                    best_vector = upper_vector
+                return
+            if depth == len(optional_sigs):
+                if upper_vector > best_vector:  # pragma: no cover
+                    best_vector = upper_vector
+                return
+            sig_index = optional_sigs[depth]
+            next_mask = sig_mask | {sig_index}
+            if signature_feasible(next_mask):
+                vector_dfs(depth + 1, frozenset(next_mask),
+                           add(optional_vector,
+                               optional_member_counts[sig_index]))
+            vector_dfs(depth + 1, sig_mask, optional_vector)
+
+        vector_dfs(0, forced_sig_mask, tuple([0] * levels))
+
+        forced_member_vector = [0] * levels
+        for local in range(size):
+            if forced_local & (1 << local):
+                forced_member_vector[priorities[local]] += 1
+        target = [best_vector[level] - forced_member_vector[level]
+                  for level in range(levels)]
+        if any(count < 0 for count in target):  # pragma: no cover
+            return None
+
+        # Phase 2: smallest sorted-ID tuple reaching the vector within allowed.
+        optional_plugins = [local for local in range(size)
+                            if (allowed_local & (1 << local)
+                                and not (forced_local & (1 << local)))]
+        suffix_counts = [None] * (len(optional_plugins) + 1)
+        remaining_plugins = [0] * levels
+        suffix_counts[-1] = tuple(remaining_plugins)
+        for index in range(len(optional_plugins) - 1, -1, -1):
+            remaining_plugins[priorities[optional_plugins[index]]] += 1
+            suffix_counts[index] = tuple(remaining_plugins)
+
+        def sigs_of(local_mask):
+            result = set(forced_signatures)
+            for local in range(size):
+                if local_mask & (1 << local):
+                    result.add(local_signature[local])
+            return frozenset(result)
+
+        memo = {}
+
+        def completion_exists(index, local_mask, remaining_counts):
+            sig_mask = sigs_of(local_mask)
+            key = (index, sig_mask, remaining_counts)
+            cached_result = memo.get(key)
+            if cached_result is not None:
+                return cached_result
+            if any(count < 0 for count in remaining_counts):
+                memo[key] = False
+                return False
+            if any(remaining_counts[level] > suffix_counts[index][level]
+                   for level in range(levels)):
+                memo[key] = False
+                return False
+            maximal = set(sig_mask)
+            for local in optional_plugins[index:]:
+                maximal.add(local_signature[local])
+            if signature_feasible(frozenset(maximal)):
+                memo[key] = True
+                return True
+            if not signature_feasible(sig_mask):
+                memo[key] = False
+                return False
+            if index == len(optional_plugins):
+                result = not any(remaining_counts)
+                memo[key] = result
+                return result
+            local = optional_plugins[index]
+            bit = 1 << local
+            level = priorities[local]
+            if remaining_counts[level] > 0:
+                next_counts = list(remaining_counts)
+                next_counts[level] -= 1
+                if completion_exists(index + 1, local_mask | bit,
+                                     tuple(next_counts)):
+                    memo[key] = True
+                    return True
+            result = completion_exists(index + 1, local_mask, remaining_counts)
+            memo[key] = result
+            return result
+
+        chosen_local = forced_local
+        remaining_target = target
+        for scan, local in enumerate(optional_plugins):
+            bit = 1 << local
+            level = priorities[local]
+            if remaining_target[level] <= 0:
+                continue
+            next_counts = list(remaining_target)
+            next_counts[level] -= 1
+            if completion_exists(scan + 1, chosen_local | bit,
+                                 tuple(next_counts)):
+                chosen_local |= bit
+                remaining_target = next_counts
+        if any(remaining_target) or not feasible_local(chosen_local):
+            return None
+        return chosen_local
+
+    def _solve_by_signatures(self, positions, forced_local, signature_members):
+        """Search over distinct need signatures (often far fewer than plugins)."""
+        size = len(positions)
+        global_bits = [1 << position for position in positions]
+        priorities = [self.priorities[position] for position in positions]
+        levels = _ADMIT_PRIORITY_HIGH + 1
+
+        def to_global(local_mask):
+            global_mask = 0
+            for local in range(size):
+                if local_mask & (1 << local):
+                    global_mask |= global_bits[local]
+            return global_mask
+
+        def feasible_local(local_mask):
+            return self.feasible(to_global(local_mask))
+
+        # Local plugin positions are already in sorted-ID order.
+        signatures = tuple(signature_members)
+        members = [tuple(signature_members[signature]) for signature in signatures]
+        signature_count = len(signatures)
+        representative_bit = [1 << members[s][0] for s in range(signature_count)]
+        local_signature = [0] * size
+        for sig_index, member_locals in enumerate(members):
+            for local in member_locals:
+                local_signature[local] = sig_index
+
+        forced_signatures = 0
+        for local in range(size):
+            if forced_local & (1 << local):
+                forced_signatures |= 1 << local_signature[local]
+
+        sig_feasible_cache = {}
+
+        def signature_feasible(sig_mask):
+            cached_result = sig_feasible_cache.get(sig_mask)
+            if cached_result is not None:
+                return cached_result
+            plugin_mask = forced_local
+            for sig_index in range(signature_count):
+                if sig_mask & (1 << sig_index):
+                    plugin_mask |= representative_bit[sig_index]
+            result = feasible_local(plugin_mask)
+            sig_feasible_cache[sig_mask] = result
+            return result
+
+        if not signature_feasible(forced_signatures):
+            return None
+
+        # Per-priority counts gained by fully selecting each signature class.
+        signature_full_counts = []
+        for member_locals in members:
+            counts = [0] * levels
+            for local in member_locals:
+                counts[priorities[local]] += 1
+            signature_full_counts.append(tuple(counts))
+
+        # Counts contributed by the forced signature classes: they are active
+        # on every feasible path, so every count vector must include them.
+        forced_vector = [0] * levels
+        for sig_index in range(signature_count):
+            if forced_signatures & (1 << sig_index):
+                full = signature_full_counts[sig_index]
+                forced_vector = [forced_vector[level] + full[level]
+                                 for level in range(levels)]
+        forced_vector = tuple(forced_vector)
+
+        # Upper bound on optional per-priority selections at every depth.
+        remaining = [0] * levels
+        upper = [None] * (signature_count + 1)
+        upper[signature_count] = tuple(remaining)
+        for sig_index in range(signature_count - 1, -1, -1):
+            if not (forced_signatures & (1 << sig_index)):
+                full = signature_full_counts[sig_index]
+                remaining = [remaining[level] + full[level]
+                             for level in range(levels)]
+            upper[sig_index] = tuple(remaining)
+
+        # Every signature bit at or after a depth: the maximal completion of a
+        # phase-1 node adds all of them.
+        suffix_all_sig = [0] * (signature_count + 1)
+        for sig_index in range(signature_count - 1, -1, -1):
+            suffix_all_sig[sig_index] = (
+                suffix_all_sig[sig_index + 1] | (1 << sig_index)
+            )
+
+        def add(vectors):
+            totals = [0] * levels
+            for vector in vectors:
+                for level in range(levels):
+                    totals[level] += vector[level]
+            return tuple(totals)
+
+        # Phase 1: the lexicographically maximal per-priority count vector.
+        # Whenever a signature is active, all of its members may be selected
+        # for free (identical constraints), so count maximization means fully
+        # selecting every active signature class.  Forced classes are already
+        # baked into every vector.
+        best_vector = forced_vector
+
+        def best_vector_dfs(depth, sig_mask, optional_vector):
+            nonlocal best_vector
+            upper_vector = add([forced_vector, optional_vector, upper[depth]])
+            if upper_vector <= best_vector:
+                return
+            # Feasibility is monotone: if the all-inclusive completion is
+            # feasible, the subtree's upper bound is immediately achievable.
+            if signature_feasible(sig_mask | suffix_all_sig[depth]):
+                if upper_vector > best_vector:
+                    best_vector = upper_vector
+                return
+            if depth == signature_count:
+                if upper_vector > best_vector:  # pragma: no cover - handled above
+                    best_vector = upper_vector
+                return
+            bit = 1 << depth
+            if forced_signatures & bit:
+                best_vector_dfs(depth + 1, sig_mask | bit, optional_vector)
+                return
+            next_mask = sig_mask | bit
+            if signature_feasible(next_mask):
+                best_vector_dfs(
+                    depth + 1, next_mask,
+                    add([optional_vector, signature_full_counts[depth]]),
+                )
+            best_vector_dfs(depth + 1, sig_mask, optional_vector)
+
+        best_vector_dfs(0, forced_signatures, tuple([0] * levels))
+
+        # Phase 2: among plugin sets with that count vector, take the smallest
+        # sorted tuple of plugin IDs.  Only the actual forced members are
+        # mandatory; other members of a forced signature class stay selectable
+        # because selecting them never changes feasibility.
+        forced_member_vector = [0] * levels
+        for local in range(size):
+            if forced_local & (1 << local):
+                forced_member_vector[priorities[local]] += 1
+        forced_member_vector = tuple(forced_member_vector)
+        target = [best_vector[level] - forced_member_vector[level]
+                  for level in range(levels)]
+        if any(count < 0 for count in target):  # pragma: no cover - guarded above
+            return None
+
+        suffix = [None] * (size + 1)
+        remaining_plugins = [0] * levels
+        suffix[size] = tuple(remaining_plugins)
+        for local in range(size - 1, -1, -1):
+            if not (forced_local & (1 << local)):
+                remaining_plugins[priorities[local]] += 1
+            suffix[local] = tuple(remaining_plugins)
+
+        # Union of signatures referenced by plugins at or after each position.
+        suffix_sig = [0] * (size + 1)
+        for local in range(size - 1, -1, -1):
+            suffix_sig[local] = (
+                suffix_sig[local + 1] | (1 << local_signature[local])
+            )
+
+        def active_signatures(local_mask):
+            sig_mask = forced_signatures
+            for local in range(size):
+                if local_mask & (1 << local):
+                    sig_mask |= 1 << local_signature[local]
+            return sig_mask
+
+        completion_memo = {}
+
+        def completion_exists(start, local_mask, remaining_counts):
+            sig_mask = active_signatures(local_mask)
+            key = (start, sig_mask, remaining_counts)
+            cached_result = completion_memo.get(key)
+            if cached_result is not None:
+                return cached_result
+            if any(count < 0 for count in remaining_counts):
+                completion_memo[key] = False
+                return False
+            if any(remaining_counts[level] > suffix[start][level]
+                   for level in range(levels)):
+                completion_memo[key] = False
+                return False
+            # Monotonicity again: when the maximal completion is feasible, some
+            # cardinality-valid subset (the bounds above guarantee one) is too.
+            if signature_feasible(sig_mask | suffix_sig[start]):
+                completion_memo[key] = True
+                return True
+            if not signature_feasible(sig_mask):
+                completion_memo[key] = False
+                return False
+            if start == size:
+                result = not any(remaining_counts)
+                completion_memo[key] = result
+                return result
+
+            bit = 1 << start
+            level = priorities[start]
+            if forced_local & bit:
+                # Mandatory members do not consume the remaining budget.
+                result = completion_exists(start + 1, local_mask | bit,
+                                           remaining_counts)
+                completion_memo[key] = result
+                return result
+
+            # Inclusion first: it yields the smaller ID tuple when both
+            # branches admit a completion.
+            if remaining_counts[level] > 0:
+                next_counts = list(remaining_counts)
+                next_counts[level] -= 1
+                if completion_exists(start + 1, local_mask | bit,
+                                     tuple(next_counts)):
+                    completion_memo[key] = True
+                    return True
+            result = completion_exists(start + 1, local_mask, remaining_counts)
+            completion_memo[key] = result
+            return result
+
+        chosen_local = forced_local
+        last = -1
+        while True:
+            if not any(target):
+                break
+            picked = None
+            for local in range(last + 1, size):
+                bit = 1 << local
+                if chosen_local & bit or (forced_local & bit):
+                    continue
+                level = priorities[local]
+                if target[level] <= 0:
+                    continue
+                next_counts = list(target)
+                next_counts[level] -= 1
+                if completion_exists(local + 1, chosen_local | bit,
+                                     tuple(next_counts)):
+                    picked = local
+                    break
+            if picked is None:
+                return None
+            chosen_local |= 1 << picked
+            target[priorities[picked]] -= 1
+            last = picked
+
+        if not feasible_local(chosen_local):
+            return None
+        return to_global(chosen_local)
+
+    def enabled_ids(self, mask):
+        return tuple(self.ids[position] for position in range(len(self.ids))
+                     if mask & (1 << position))
+
+
 class Runtime:
     """Publish only complete resource environments."""
 
@@ -850,6 +1649,61 @@ class Runtime:
         resolved = catalog.resolve(roots)
         self._installed = resolved
         return self.versions()
+
+    def install_admitted(self, catalog, required, plugins, *, force=()):
+        host_needs, plugin_specs, force_ids = _validate_admission_arguments(
+            catalog, required, plugins, force
+        )
+        planner = _AdmissionPlanner(catalog, host_needs, plugin_specs, force_ids)
+        # Raises Conflict when the host and its forced plugins share no
+        # closure; nothing has been published yet, so the active environment
+        # stays untouched.
+        main_mask = planner.optimize()
+        main_enabled = planner.enabled_ids(main_mask)
+
+        main_needs = list(host_needs)
+        for position, plugin_id in enumerate(planner.ids):
+            if main_mask & (1 << position):
+                main_needs.extend(planner.needs[position])
+        # Re-resolve from scratch so the installed bytes follow Catalog's own
+        # version selection rather than any candidate seen during admission.
+        resolved = catalog.resolve(tuple(main_needs))
+
+        alternatives = {}
+        main_set = set(main_enabled)
+        for position, plugin_id in enumerate(planner.ids):
+            if main_mask & (1 << position):
+                continue
+            # Each preview is independent: force the original force list plus
+            # only this one losing plugin.
+            preview = _AdmissionPlanner(
+                catalog, host_needs, plugin_specs,
+                tuple(force_ids) + (plugin_id,),
+            )
+            # The catalog never changes, so feasibility and component results
+            # remain valid for every independent preview.
+            preview._feasible_cache = planner._feasible_cache
+            preview._solve_cache = planner._solve_cache
+            try:
+                preview_mask = preview.optimize()
+            except Conflict:
+                alternatives[plugin_id] = None
+                continue
+            preview_enabled = preview.enabled_ids(preview_mask)
+            preview_set = set(preview_enabled)
+            alternatives[plugin_id] = {
+                "start": tuple(sorted(preview_set - main_set)),
+                "stop": tuple(sorted(main_set - preview_set)),
+            }
+
+        # Publish only once the main closure and every preview are prepared.
+        self._installed = resolved
+        return {
+            "enabled": main_enabled,
+            "versions": {name: release.version
+                         for name, release in sorted(resolved.items())},
+            "alternatives": alternatives,
+        }
 
     def install_from_volumes(self, volumes, roots):
         if not isinstance(volumes, Mapping):

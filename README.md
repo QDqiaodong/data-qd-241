@@ -229,3 +229,67 @@ runtime.install_from_volumes(
 runtime.read("codec")   # b'c2xxx'
 ```
 
+## 按优先级接纳可选插件与强开预演
+
+`Runtime.install_admitted(catalog, required, plugins, *, force=())` 在同一份资源
+环境里决定哪些可选插件可以启动。`plugins` 把插件 ID 映射到 `(优先级, 约束序列)`，
+数值越小越重要；一组插件只有在宿主与组内所有插件的约束能解出**同一份完整闭包**时
+才可启动，插件整体加入或落选，落选者不注入任何约束。接纳先依次最大化优先级 0、1、…
+的启动数量，数量向量相同时取插件 ID 字典序最小的一组，与映射的录入次序无关。
+
+返回 `{"enabled", "versions", "alternatives"}`：`enabled` 是按 ID 排序的获选集合，
+`versions` 是实际安装闭包的完整版本映射（资源字节由一次独立的 `Catalog.resolve`
+决定，而不是搜索中碰到的任意可行版本），`alternatives` 为每个落选插件给出强开预演。
+预演只在原 `force` 上额外强制该插件、用同一规则重新决策；可行时给出相对主结果的
+`start`/`stop` 名单，无解时为 `None`。**预演绝不挂载资源**，只有主结果与全部预演
+都准备好后才发布环境，`read` 与 `versions` 始终对应已发布的主结果。
+
+```python
+from packages import Catalog, Need, Release, Runtime
+
+catalog = Catalog([
+    Release("gate", 1, b"gate1"), Release("gate", 2, b"gate2"),
+    Release("codec", 1, b"codec1"), Release("codec", 2, b"codec2"),
+    Release("mux", 1, b"mux1"), Release("mux", 2, b"mux2"),
+    Release("worker", 1, b"worker", (Need("codec", 2, 3),)),
+])
+plugins = {
+    # one 需要 worker（连带 codec2）与 mux1；two/three 只要 codec1。
+    "one": (4, (Need("worker"), Need("mux", 1, 2))),
+    "two": (4, (Need("codec", 1, 2),)),
+    "three": (4, (Need("codec", 1, 2),)),
+    "four": (7, (Need("mux", 2, 3),)),
+    "locked": (0, (Need("gate", 2, 3),)),   # 与宿主 gate1 互斥
+}
+runtime = Runtime()
+result = runtime.install_admitted(catalog, (Need("gate", 1, 2),), plugins)
+
+result["enabled"]      # ('four', 'three', 'two')
+runtime.read("mux")    # b'mux2'：实际发布的是主结果闭包
+result["alternatives"]["one"]
+# {'start': ('one',), 'stop': ('four', 'three', 'two')}
+result["alternatives"]["locked"]   # None：即使停掉其他插件也无解
+
+# 预演之后环境没有任何变化：mux 仍是主结果选中的 mux2。
+runtime.read("mux")    # b'mux2'
+
+# 维护者按预演真正强开 one，才会切换到预演指向的名单与闭包。
+forced = runtime.install_admitted(
+    catalog, (Need("gate", 1, 2),), plugins, force=("one",)
+)
+forced["enabled"]      # ('one',)
+runtime.read("mux")    # b'mux1'
+runtime.read("codec")  # b'codec2'
+runtime.read("worker") # b'worker'
+
+# 强开一个与宿主无共同解的插件会抛 Conflict，已发布环境原样保留。
+versions_before = runtime.versions()
+try:
+    runtime.install_admitted(
+        catalog, (Need("gate", 1, 2),), plugins, force=("one", "locked")
+    )
+except Conflict:
+    pass
+assert runtime.versions() == versions_before
+```
+
