@@ -17,6 +17,27 @@ class StaleMigration(RuntimeError):
     """The active closure changed after the migration plan was prepared."""
 
 
+class CompileError(RuntimeError):
+    """A resource recipe failed to produce a complete derived byte string."""
+
+
+class CompileCycle(RuntimeError):
+    """Recipes actually read each other, forming a value-obligation cycle.
+
+    Deliberately not a ``CompileError`` subtype: a cycle is a structural
+    property of the recipes' real reads, distinct from a recipe that merely
+    threw, returned non-bytes, or over-read.
+    """
+
+    def __init__(self, message, path):
+        super().__init__(message)
+        self.path = tuple(path)
+
+
+class CompiledMismatch(RuntimeError):
+    """A compiled artifact is missing or does not match the live materials."""
+
+
 class FanoutBlocked(RuntimeError):
     """Retention capacity cannot cover every consumer's lag."""
 
@@ -39,6 +60,8 @@ _ADMIT_PRIORITY_LOW = 0
 _ADMIT_PRIORITY_HIGH = 9
 # Version-assignment enumeration is only the cheaper strategy below this size.
 _ADMIT_ASSIGNMENT_LIMIT = 20000
+_MAX_COMPILED_PACKAGES = 64
+_MAX_COMPILE_READS = 32
 
 
 def _name(value):
@@ -169,6 +192,20 @@ class Catalog:
         if result is None:
             raise Conflict("no compatible dependency closure")
         return MappingProxyType(result)
+
+    def compile_resources(self, roots, recipes, *, previous=None):
+        """Compile the recipes of one resolved closure into a detached bundle.
+
+        Every selected release with a registered recipe is compiled at most
+        once.  ``previous`` is a bundle from an earlier build; entries whose
+        actual reads still match the live materials are reused verbatim
+        without invoking their compiler.
+        """
+        validated = _validate_recipes(recipes)
+        previous_entries = _validated_previous_bundle(previous)
+        closure = self.resolve(roots)
+        compiled = _compile_closure(closure, validated, previous_entries)
+        return CompiledBundle(compiled)
 
     def prepare_recovery_bundle(self, existing, profiles, *, volume_limits, extra_limit):
         if not isinstance(existing, Mapping) or not isinstance(volume_limits, Mapping):
@@ -1639,6 +1676,376 @@ class _AdmissionPlanner:
                      if mask & (1 << position))
 
 
+class CompiledEntry:
+    """One package's derived bytes plus the reads that produced them."""
+
+    __slots__ = ("_name", "_version", "_recipe_id", "_resource", "_data", "_reads")
+
+    def __init__(self, name, version, recipe_id, resource, data, reads):
+        self._name = name
+        self._version = version
+        self._recipe_id = recipe_id
+        self._resource = resource
+        self._data = data
+        # Tuple of (dependency name, final bytes) in request order.
+        self._reads = tuple(reads)
+
+    @property
+    def name(self):
+        return self._name
+
+    @property
+    def version(self):
+        return self._version
+
+    @property
+    def recipe_id(self):
+        return self._recipe_id
+
+    @property
+    def resource(self):
+        return self._resource
+
+    @property
+    def data(self):
+        return self._data
+
+    @property
+    def reads(self):
+        return self._reads
+
+    def __eq__(self, other):
+        if not isinstance(other, CompiledEntry):
+            return NotImplemented
+        return (self._name == other._name
+                and self._version == other._version
+                and self._recipe_id == other._recipe_id
+                and self._resource == other._resource
+                and self._data == other._data
+                and self._reads == other._reads)
+
+    def __hash__(self):
+        return hash((self._name, self._version, self._recipe_id,
+                     self._resource, self._data, self._reads))
+
+    def __repr__(self):
+        return (f"CompiledEntry({self._name!r}, {self._version!r}, "
+                f"{self._recipe_id!r}, {len(self._data)} bytes, "
+                f"{len(self._reads)} reads)")
+
+
+class CompiledBundle:
+    """A read-only, detached set of compiled artifacts."""
+
+    __slots__ = ("_entries",)
+
+    def __init__(self, entries):
+        self._entries = MappingProxyType(
+            {name: entry for name, entry in sorted(entries.items())}
+        )
+
+    def read(self, package):
+        return self._entries[package].data
+
+    def entry(self, package):
+        return self._entries[package]
+
+    def names(self):
+        return tuple(self._entries.keys())
+
+    def __len__(self):
+        return len(self._entries)
+
+    def __contains__(self, package):
+        return package in self._entries
+
+    def __iter__(self):
+        return iter(self._entries)
+
+    def __repr__(self):
+        return f"CompiledBundle({tuple(self._entries)!r})"
+
+
+def _validate_recipes(recipes):
+    if not isinstance(recipes, Mapping):
+        raise ValueError("recipes must be a mapping of package names")
+    if len(recipes) > _MAX_COMPILED_PACKAGES:
+        raise ValueError("at most 64 recipes are supported")
+    validated = {}
+    for name, spec in recipes.items():
+        _name(name)
+        if not isinstance(spec, tuple) or len(spec) != 2:
+            raise ValueError(f"recipe for {name!r} must be a (recipe_id, build) tuple")
+        recipe_id, build = spec
+        if type(recipe_id) is not str or not recipe_id:
+            raise ValueError(f"recipe id for {name!r} must be a non-empty string")
+        if not callable(build):
+            raise ValueError(f"recipe build for {name!r} must be callable")
+        validated[name] = (recipe_id, build)
+    return validated
+
+
+def _validate_recipe_ids(recipe_ids):
+    if not isinstance(recipe_ids, Mapping):
+        raise ValueError("recipe_ids must be a mapping of package names")
+    if len(recipe_ids) > _MAX_COMPILED_PACKAGES:
+        raise ValueError("at most 64 recipe ids are supported")
+    validated = {}
+    for name, recipe_id in recipe_ids.items():
+        _name(name)
+        if type(recipe_id) is not str or not recipe_id:
+            raise ValueError(f"recipe id for {name!r} must be a non-empty string")
+        validated[name] = recipe_id
+    return validated
+
+
+def _validated_previous_bundle(previous):
+    if previous is None:
+        return {}
+    if not isinstance(previous, CompiledBundle):
+        raise ValueError("previous must be a CompiledBundle or None")
+    entries = previous._entries
+    if len(entries) > _MAX_COMPILED_PACKAGES:
+        raise ValueError("previous bundle has too many package artifacts")
+    for name, entry in entries.items():
+        if not isinstance(entry, CompiledEntry) or entry.name != name:
+            raise ValueError("previous bundle contains an invalid artifact")
+        if len(entry.reads) > _MAX_COMPILE_READS:
+            raise ValueError("previous bundle artifact has too many reads")
+    return dict(entries)
+
+
+class _BuildContext:
+    """Run one closure's recipes, memoizing each package at most once.
+
+    ``state`` doubles as the cycle guard: a compiler is marked ``IN_PROGRESS``
+    before it starts, so a read that re-enters it proves a real cycle of value
+    obligations rather than merely a declared dependency loop.  ``memo`` maps a
+    name to ``(final_bytes, reads)``; ``reads`` is the ordered sequence of
+    ``(dependency_name, final_bytes)`` requests that produced it.
+    """
+
+    IN_PROGRESS = object()
+
+    def __init__(self, closure, recipes, previous_entries):
+        self.closure = closure
+        self.recipes = recipes
+        self.previous_entries = previous_entries
+        self.memo = {}
+        self.state = {}
+        self.stack = []
+        self.reuse_stack = []
+
+    def final(self, name):
+        """Return ``(final_bytes, reads)`` for one closure package."""
+        if name in self.state:
+            if self.state[name] is self.IN_PROGRESS:
+                cycle = self.stack[self.stack.index(name):] + [name]
+                raise CompileCycle(
+                    "recipes read each other in a cycle: " + " -> ".join(cycle),
+                    cycle,
+                )
+            return self.memo[name]
+
+        if name not in self.closure:
+            raise CompileError(f"{name!r} is not in the resolved closure")
+        release = self.closure[name]
+
+        if name not in self.recipes:
+            result = (release.resource, ())
+            self.memo[name] = result
+            self.state[name] = "done"
+            return result
+
+        recipe_id, build = self.recipes[name]
+        previous_entry = self.previous_entries.get(name)
+        if previous_entry is not None and name not in self.reuse_stack:
+            self.reuse_stack.append(name)
+            try:
+                reusable = self.reusable(previous_entry, release, recipe_id)
+            finally:
+                self.reuse_stack.pop()
+            if reusable:
+                result = (previous_entry.data, previous_entry.reads)
+                self.memo[name] = result
+                self.state[name] = "done"
+                return result
+
+        self.state[name] = self.IN_PROGRESS
+        self.stack.append(name)
+        try:
+            result = self.run_recipe(release, build)
+        finally:
+            self.stack.pop()
+            del self.state[name]
+        self.memo[name] = result
+        self.state[name] = "done"
+        return result
+
+    def reusable(self, entry, release, recipe_id):
+        """Whether a previous artifact still matches the live build inputs.
+
+        Only the previous run's *actual* reads are replayed, in order, and only
+        until the first mismatch: once an earlier read yields a different
+        value, the recipe would have taken a different branch, so the later
+        old requests are no longer obligatory inputs and must not be evaluated
+        (which could start a compiler the new build never needs).
+        """
+        if (entry.name != release.name or entry.version != release.version
+                or entry.recipe_id != recipe_id or entry.resource != release.resource):
+            return False
+        direct = {need.name for need in release.dependencies}
+        for name, value in entry.reads:
+            if name not in direct:
+                return False
+            if self.final(name)[0] != value:
+                return False
+        return True
+
+    def run_recipe(self, release, build):
+        """Drive one builder to completion, enforcing read limits and direct deps."""
+        direct = {need.name for need in release.dependencies}
+        try:
+            generator = build(release.resource)
+        except (CompileError, CompileCycle):
+            raise
+        except Exception as exc:
+            raise CompileError(
+                f"recipe for {release.name!r} failed to start"
+            ) from exc
+        if (generator is None or not hasattr(generator, "__next__")
+                or not hasattr(generator, "send")):
+            raise CompileError(
+                f"recipe for {release.name!r} did not return a generator"
+            )
+
+        reads = []
+        sent = None
+        started = False
+        try:
+            while True:
+                try:
+                    request = generator.send(sent) if started else next(generator)
+                except StopIteration as stop:
+                    result = stop.value
+                    break
+                started = True
+                sent = None
+                if type(request) is not str or request not in direct:
+                    raise CompileError(
+                        f"recipe for {release.name!r} requested non-direct "
+                        f"dependency {request!r}"
+                    )
+                if len(reads) >= _MAX_COMPILE_READS:
+                    raise CompileError(
+                        f"recipe for {release.name!r} exceeded "
+                        f"{_MAX_COMPILE_READS} reads"
+                    )
+                value = self.final(request)[0]
+                reads.append((request, value))
+                sent = value
+        except (CompileError, CompileCycle):
+            raise
+        except Exception as exc:
+            raise CompileError(
+                f"recipe for {release.name!r} failed"
+            ) from exc
+        finally:
+            try:
+                generator.close()
+            except Exception:
+                pass
+
+        if type(result) is not bytes:
+            raise CompileError(
+                f"recipe for {release.name!r} returned a non-bytes result"
+            )
+        return result, tuple(reads)
+
+
+def _compile_closure(closure, recipes, previous_entries):
+    context = _BuildContext(closure, recipes, previous_entries)
+    compiled = {}
+    for name in sorted(closure):
+        if name not in recipes:
+            continue
+        recipe_id, _build = recipes[name]
+        data, reads = context.final(name)
+        compiled[name] = CompiledEntry(
+            name,
+            closure[name].version,
+            recipe_id,
+            closure[name].resource,
+            data,
+            reads,
+        )
+    return compiled
+
+
+def _install_compiled_closure(resolved, ids, bundle):
+    """Return ``name -> installed Release`` after verifying every artifact.
+
+    Matching replays each artifact's recorded reads against the *live* final
+    bytes: a dependency with a recipe id (and thus an artifact) contributes
+    the artifact's bytes, while everything else contributes its raw resource.
+    Nothing is published until all selected artifacts verify.
+    """
+    entries = bundle._entries
+    done = {}
+    pending = set()
+
+    def final_bytes(name):
+        if name in done:
+            return done[name]
+        if name in pending:
+            raise CompiledMismatch("bundle artifacts form a read cycle")
+        release = resolved[name]
+        if name not in ids:
+            done[name] = release.resource
+            return done[name]
+
+        entry = entries.get(name)
+        if entry is None:
+            raise CompiledMismatch(f"bundle has no artifact for {name!r}")
+        recipe_id = ids[name]
+        if (entry.name != name or entry.version != release.version
+                or entry.recipe_id != recipe_id
+                or entry.resource != release.resource):
+            raise CompiledMismatch(
+                f"bundle artifact for {name!r} does not match live materials"
+            )
+        direct = {need.name for need in release.dependencies}
+        pending.add(name)
+        try:
+            for dependency, value in entry.reads:
+                if dependency not in direct:
+                    raise CompiledMismatch(
+                        f"bundle artifact for {name!r} read a non-direct "
+                        f"dependency {dependency!r}"
+                    )
+                if final_bytes(dependency) != value:
+                    raise CompiledMismatch(
+                        f"bundle artifact for {name!r} is stale: "
+                        f"{dependency!r} yielded different bytes"
+                    )
+        finally:
+            pending.discard(name)
+        done[name] = entry.data
+        return done[name]
+
+    installed = {}
+    for name in sorted(resolved):
+        release = resolved[name]
+        if name in ids:
+            data = final_bytes(name)
+            installed[name] = Release(
+                release.name, release.version, data, release.dependencies
+            )
+        else:
+            installed[name] = release
+    return installed
+
+
 class Runtime:
     """Publish only complete resource environments."""
 
@@ -1745,6 +2152,28 @@ class Runtime:
         catalog = Catalog(merged.values())
         resolved = catalog.resolve(tuple(roots))
         self._installed = resolved
+        return self.versions()
+
+    def install_compiled(self, catalog, roots, recipe_ids, bundle):
+        """Install a live closure whose recipe packages come from a build bundle.
+
+        The live catalog still resolves the full closure on its own.  Every
+        selected package that has a recipe id must have a bundle entry whose
+        previous reads still match the live materials; otherwise nothing is
+        published and ``CompiledMismatch`` is raised.  Packages without a
+        recipe id keep their live raw resource.
+        """
+        ids = _validate_recipe_ids(recipe_ids)
+        if not isinstance(bundle, CompiledBundle):
+            raise ValueError("bundle must be a CompiledBundle")
+        resolved = catalog.resolve(roots)
+
+        # Verify the entire closure and every required artifact before
+        # publishing; any mismatch leaves the active environment untouched.
+        installed = _install_compiled_closure(resolved, ids, bundle)
+        self._installed = MappingProxyType(
+            {name: installed[name] for name in sorted(installed)}
+        )
         return self.versions()
 
     def read(self, package):

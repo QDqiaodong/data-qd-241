@@ -293,3 +293,87 @@ except Conflict:
 assert runtime.versions() == versions_before
 ```
 
+## 构建工位产出派生资源，现场免编译装载
+
+图集、着色器表等派生字节只在离线工位生成，现场进程没有编译器。
+`Catalog.compile_resources(roots, recipes, previous=None)` 先按现有规则解出完整闭包，
+只编译闭包中登记了配方的包；未登记或未选中的包最终字节就是原始资源。
+
+`recipes` 把包名映射到 `(recipe_id, build)`。`build(raw)` 接收该发行版的原始字节，
+返回一个生成器：`yield` 一个**直接依赖**包名，库送回该包的最终字节（有配方即派生
+结果，否则原始字节），生成器最后 `return bytes`。配方可以重复读取、按已读内容改变
+后续读取对象；每次构建同包至多启动一次编译器，每次执行最多 32 次读取，第 33 次抛
+`CompileError` 且不返回半成品。真实互相取值形成环时抛 `CompileCycle`，`path`
+给出首尾同名的实际读取环。编译器抛错、返回非字节、请求非直接依赖同样抛 `CompileError`。
+
+返回的 `CompiledBundle` 可脱离原目录单独交付，`read(package)` 读取编译字节（未编译
+的名字抛 `KeyError`）。把它作为下次构建的 `previous` 时，仅当同包名、同版本、同原始
+字节、同配方 ID，且**上次实际读取**的每个依赖现在仍是直接依赖并给出相同最终字节，
+才复用而不调用编译器；核对的是上一次的真实读取，而不是整张声明图或依赖版本。
+
+```python
+from packages import Catalog, Need, Release, Runtime
+
+def build_a(raw):
+    mode = yield "mode"
+    if mode == b"L":
+        return (yield "b")
+    return b"tile"
+
+def build_b(raw):
+    mode = yield "mode"
+    if mode == b"R":
+        return (yield "a") + b"/b"
+    return b"tile"
+
+def build_c(raw):
+    return b"C:" + (yield "a")
+
+recipes = {"a": ("a-v1", build_a), "b": ("b-v1", build_b),
+           "c": ("c-v1", build_c)}
+recipe_ids = {"a": "a-v1", "b": "b-v1", "c": "c-v1"}
+
+def catalog(mode, extra=b"extra"):
+    return Catalog([
+        Release("a", 1, b"a-raw", (Need("mode"), Need("b"))),
+        Release("b", 1, b"b-raw", (Need("mode"), Need("a"))),
+        Release("c", 1, b"c-raw", (Need("a"), Need("extra"))),
+        Release("mode", 1, mode), Release("extra", 1, extra),
+    ])
+
+station = catalog(b"L").compile_resources([Need("c")], recipes)
+station.read("c")   # b'C:tile'
+
+# 只改一个从未被读取的原料：仍可复用旧产物装载，读到新 extra、原派生 c。
+runtime = Runtime()
+runtime.install_compiled(
+    catalog(b"L", b"extra-2"), [Need("c")], recipe_ids, station,
+)
+runtime.read("c")       # b'C:tile'
+runtime.read("extra")   # b'extra-2'
+
+# 实际读取方向改变（mode 改成 R）后旧产物已陈旧，现场拒绝且不改动活动环境；
+# 换成现场目录重建的 R 产物即可启动。
+stale = catalog(b"R", b"extra-2")
+try:
+    runtime.install_compiled(stale, [Need("c")], recipe_ids, station)
+except CompiledMismatch:
+    pass   # 活动 c、mode 仍是 L 环境，未被替换
+fresh = stale.compile_resources([Need("c")], recipes, previous=station)
+runtime.install_compiled(stale, [Need("c")], recipe_ids, fresh)
+runtime.read("b")       # b'tile/b'
+```
+
+`Runtime.install_compiled(catalog, roots, recipe_ids, bundle)` 只接收包名到配方 ID
+的映射，不需要编译器。现场仍从自己的目录正常解析完整闭包，不因产物回退版本；闭包中
+每个登记了配方的包都必须有满足上述复用条件的产物，任一缺失或不匹配抛
+`CompiledMismatch`，并保留先前的活动版本与字节。没有配方的包使用现场原始资源，
+产物中未被选用的条目不进入活动环境；普通 `install` 不会自动采用编译产物。
+
+**何时更换配方 ID**：每当编译器的行为改变——即相同的原始字节与逐次读入会产出不同
+结果，或会改变它的读取序列——就必须换一个 `recipe_id`。否则旧产物会被当成仍然有效的
+缓存继续复用。仅修改被读取资源的原始字节、或调整声明依赖却未改变实际读取时无需换 ID，
+构建会自行按真实读取重新判断复用。两个入口的配方映射各最多登记 64 个包（未选中的也
+计数），非法结构、空 ID 或非回调抛 `ValueError`，且不调用编译器、不替换活动环境。
+
+
