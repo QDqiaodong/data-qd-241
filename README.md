@@ -376,4 +376,57 @@ runtime.read("b")       # b'tile/b'
 构建会自行按真实读取重新判断复用。两个入口的配方映射各最多登记 64 个包（未选中的也
 计数），非法结构、空 ID 或非回调抛 `ValueError`，且不调用编译器、不替换活动环境。
 
+## 共用构建缓存与可带走的交付文件
+
+多个工位可以共用一个本地缓存目录并行出包。
+`Catalog.compile_cached(roots, recipes, *, cache_dir, delivery_file)` 的解析、配方执行、
+读取上限与异常契约与 `compile_resources` 一致，只是复用来源换成缓存目录中**已成功交付**
+的条目：同名、同版本、同配方 ID、同原始字节，且逐次实际读入仍得到相同最终字节才命中；
+同一条目的不同输入历史可并存，一次构建可分别命中不同旧作业留下的条目。本次新算的条目
+只在交付文件落盘后才对后续作业可见——失败或中途终止的作业既不留交付文件，也不把算了
+一半的条目写进缓存；一个工位停在配方回调里时，别的工位照常完成构建与交付。交付目标
+已存在时抛 `FileExistsError`，绝不覆盖别的作业的成果。
+
+交付文件是自足的：只记录本次所选配方的原始字节、派生字节与逐次读入（合计最多 8 MiB，
+越界抛 `ValueError` 且不发布该批），不含任何路径，也不要求接收端反序列化 Python 对象
+或可执行配方，复制单个文件并改名后仍可直接装载。现场用
+`Runtime.install_compiled_file(catalog, roots, recipe_ids, delivery_file)` 装载，核对契约
+与 `install_compiled` 完全一致；可读而结构损坏的文件抛 `ValueError`，闭包不匹配仍抛
+`CompiledMismatch`，失败都不改变活动环境。
+
+```python
+import shutil
+from packages import Catalog, Need, Release, Runtime
+
+def catalog(mode):
+    return Catalog([
+        Release("tile", 1, b"tile-raw", (Need("mode"),)),
+        Release("mode", 1, mode),
+    ])
+
+def build_tile(raw):
+    mode = yield "mode"
+    return b"T:" + mode
+
+recipes = {"tile": ("tile-1", build_tile)}
+recipe_ids = {"tile": "tile-1"}
+
+# 工位：共用缓存目录 + 本作业自己的交付文件（已存在则拒绝覆盖）。
+bundle = catalog(b"matte").compile_cached(
+    [Need("tile")], recipes,
+    cache_dir="/tmp/shared-cache", delivery_file="/tmp/out/delivery.qd",
+)
+bundle.read("tile")   # b'T:matte'；条目同时进入共享缓存供后续作业命中
+
+# 交付文件可单独复制、改名带走。
+shutil.copyfile("/tmp/out/delivery.qd", "/tmp/field/pack-copy.bin")
+
+# 现场：没有缓存、没有配方，只用自己的目录与交付文件装载。
+runtime = Runtime()
+runtime.install_compiled_file(
+    catalog(b"matte"), [Need("tile")], recipe_ids, "/tmp/field/pack-copy.bin",
+)
+runtime.read("tile")  # b'T:matte'
+```
+
 

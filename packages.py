@@ -1,4 +1,8 @@
 """Resolve a local catalog, then switch a runtime's resource environment."""
+import hashlib
+import os
+import struct
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import combinations, product
@@ -62,6 +66,10 @@ _ADMIT_PRIORITY_HIGH = 9
 _ADMIT_ASSIGNMENT_LIMIT = 20000
 _MAX_COMPILED_PACKAGES = 64
 _MAX_COMPILE_READS = 32
+_MAX_DELIVERY_BYTES = 8 * _MIB
+_DELIVERY_MAGIC = b"QDP1"
+_CACHE_MAGIC = b"QCE1"
+_CACHE_ENTRY_SUFFIX = ".entry"
 
 
 def _name(value):
@@ -204,7 +212,56 @@ class Catalog:
         validated = _validate_recipes(recipes)
         previous_entries = _validated_previous_bundle(previous)
         closure = self.resolve(roots)
-        compiled = _compile_closure(closure, validated, previous_entries)
+        candidates = {name: (entry,) for name, entry in previous_entries.items()}
+        compiled = _compile_closure(closure, validated, candidates)
+        return CompiledBundle(compiled)
+
+    def compile_cached(self, roots, recipes, *, cache_dir, delivery_file):
+        """Compile one closure against a shared on-disk cache, then deliver.
+
+        Resolution, recipe execution, read limits, and the exception contract
+        are exactly those of ``compile_resources``; only the reuse source
+        changes.  ``cache_dir`` is a local directory shared by build stations
+        (it may be empty or not exist yet): every entry left there by a
+        previously *delivered* job is a reuse candidate, and several entries
+        for the same name and version may coexist.  This job's freshly
+        computed entries become visible to other jobs only after its delivery
+        file has been committed, so a failed or killed job neither leaves a
+        delivery file nor publishes half-computed entries, and a job parked
+        inside a recipe callback never blocks another station.
+
+        ``delivery_file`` is created atomically and is never overwritten; an
+        existing target raises ``FileExistsError``.  The file is
+        self-contained: it records only this job's selected recipe artifacts
+        (raw bytes, derived bytes, and every recorded read, at most 8 MiB in
+        total) and refers to no path, so it stays usable after being copied
+        and renamed on its own.  Media failures surface as ``OSError``.
+        """
+        validated = _validate_recipes(recipes)
+        cache_dir = _local_path(cache_dir, "cache_dir")
+        delivery_file = _local_path(delivery_file, "delivery_file")
+        closure = self.resolve(roots)
+        candidates = _load_cache_entries(cache_dir)
+        compiled = _compile_closure(closure, validated, candidates)
+        total = 0
+        for entry in compiled.values():
+            total += len(entry.resource) + len(entry.data)
+            for _dependency, value in entry.reads:
+                total += len(value)
+        if total > _MAX_DELIVERY_BYTES:
+            raise ValueError("delivery package exceeds 8 MiB of recorded bytes")
+        payload = _encode_entries(_DELIVERY_MAGIC, compiled.values())
+        _commit_delivery_file(delivery_file, payload)
+        try:
+            _publish_cache_entries(cache_dir, compiled.values())
+        except BaseException:
+            # The batch counts as delivered only once its entries are visible
+            # to later jobs; a publish failure must not leave the file behind.
+            try:
+                os.unlink(delivery_file)
+            except OSError:
+                pass
+            raise
         return CompiledBundle(compiled)
 
     def prepare_recovery_bundle(self, existing, profiles, *, volume_limits, extra_limit):
@@ -1815,6 +1872,206 @@ def _validated_previous_bundle(previous):
     return dict(entries)
 
 
+def _local_path(value, label):
+    """Return ``value`` as a local filesystem path string."""
+    try:
+        path = os.fspath(value)
+    except TypeError:
+        raise ValueError(f"{label} must be a path string or path-like object") from None
+    if type(path) is not str or not path:
+        raise ValueError(f"{label} must be a path string or path-like object")
+    return path
+
+
+def _encode_entry(entry):
+    name = entry.name.encode("ascii")
+    recipe_id = entry.recipe_id.encode("utf-8")
+    if (len(name) > 0xFFFF or len(recipe_id) > 0xFFFFFFFF
+            or not 1 <= entry.version <= 0xFFFFFFFFFFFFFFFF):
+        raise ValueError("compiled entry is not representable in the delivery format")
+    out = bytearray()
+    out += struct.pack(">H", len(name)) + name
+    out += struct.pack(">Q", entry.version)
+    out += struct.pack(">I", len(recipe_id)) + recipe_id
+    out += struct.pack(">Q", len(entry.resource)) + entry.resource
+    out += struct.pack(">Q", len(entry.data)) + entry.data
+    out += struct.pack(">I", len(entry.reads))
+    for dependency, value in entry.reads:
+        encoded = dependency.encode("ascii")
+        out += struct.pack(">H", len(encoded)) + encoded
+        out += struct.pack(">Q", len(value)) + value
+    return bytes(out)
+
+
+def _encode_entries(magic, entries):
+    """Serialize entries into a self-checking, path-free byte string."""
+    body = bytearray(magic)
+    ordered = sorted(entries, key=lambda entry: entry.name)
+    body += struct.pack(">I", len(ordered))
+    for entry in ordered:
+        body += _encode_entry(entry)
+    return bytes(body) + hashlib.sha256(body).digest()
+
+
+class _PayloadCursor:
+    __slots__ = ("data", "pos")
+
+    def __init__(self, data, pos=0):
+        self.data = data
+        self.pos = pos
+
+    def take(self, count):
+        if count < 0 or self.pos + count > len(self.data):
+            raise ValueError("delivery file is truncated")
+        chunk = self.data[self.pos:self.pos + count]
+        self.pos += count
+        return chunk
+
+    def u16(self):
+        return struct.unpack(">H", self.take(2))[0]
+
+    def u32(self):
+        return struct.unpack(">I", self.take(4))[0]
+
+    def u64(self):
+        return struct.unpack(">Q", self.take(8))[0]
+
+
+def _decode_entries(payload, magic):
+    """Parse and fully validate a serialized entry sequence.
+
+    Any structural damage — bad magic, truncation, trailing bytes, checksum
+    mismatch, invalid fields, or over-limit content — is rejected with
+    ``ValueError``.  The format never requires the receiver to deserialize
+    Python objects or executable recipes.
+    """
+    if type(payload) is not bytes or len(payload) < len(magic) + 4 + 32:
+        raise ValueError("not a recognizable delivery file")
+    body, checksum = payload[:-32], payload[-32:]
+    if body[:len(magic)] != magic:
+        raise ValueError("not a recognizable delivery file")
+    if hashlib.sha256(body).digest() != checksum:
+        raise ValueError("delivery file checksum mismatch")
+    cursor = _PayloadCursor(body, len(magic))
+    count = cursor.u32()
+    if count > _MAX_COMPILED_PACKAGES:
+        raise ValueError("delivery file has too many package artifacts")
+    entries = []
+    total = 0
+    for _ in range(count):
+        entry = _decode_entry(cursor)
+        total += len(entry.resource) + len(entry.data)
+        for _dependency, value in entry.reads:
+            total += len(value)
+        if total > _MAX_DELIVERY_BYTES:
+            raise ValueError("delivery file exceeds 8 MiB of recorded bytes")
+        entries.append(entry)
+    if cursor.pos != len(body):
+        raise ValueError("delivery file has trailing bytes")
+    return entries
+
+
+def _decode_entry(cursor):
+    name = cursor.take(cursor.u16()).decode("ascii")
+    _name(name)
+    version = cursor.u64()
+    if version < 1:
+        raise ValueError("delivery file holds an invalid version")
+    recipe_id = cursor.take(cursor.u32()).decode("utf-8")
+    if not recipe_id:
+        raise ValueError("delivery file holds an empty recipe id")
+    resource = cursor.take(cursor.u64())
+    data = cursor.take(cursor.u64())
+    read_count = cursor.u32()
+    if read_count > _MAX_COMPILE_READS:
+        raise ValueError("delivery file artifact has too many reads")
+    reads = []
+    for _ in range(read_count):
+        dependency = cursor.take(cursor.u16()).decode("ascii")
+        _name(dependency)
+        reads.append((dependency, cursor.take(cursor.u64())))
+    return CompiledEntry(name, version, recipe_id, resource, data, tuple(reads))
+
+
+def _load_cache_entries(cache_dir):
+    """Group every visible cache entry by package name.
+
+    Only files committed under the entry suffix are considered; temporary
+    files from in-flight publishers are ignored, so a reader never observes
+    a partially written entry or a batch whose job has not delivered yet.
+    A missing directory simply means an empty cache.
+    """
+    try:
+        names = os.listdir(cache_dir)
+    except FileNotFoundError:
+        return {}
+    candidates = {}
+    for filename in sorted(names):
+        if not filename.endswith(_CACHE_ENTRY_SUFFIX):
+            continue
+        path = os.path.join(cache_dir, filename)
+        if not os.path.isfile(path):
+            continue
+        with open(path, "rb") as handle:
+            payload = handle.read()
+        for entry in _decode_entries(payload, _CACHE_MAGIC):
+            candidates.setdefault(entry.name, []).append(entry)
+    return {
+        name: tuple(sorted(entries, key=_encode_entry))
+        for name, entries in candidates.items()
+    }
+
+
+def _publish_cache_entries(cache_dir, entries):
+    """Make computed entries visible to later jobs, never removing any.
+
+    Each entry is written to a temporary file and atomically renamed to its
+    content-addressed final name: concurrent readers see the complete entry
+    or nothing, identical entries from overlapping jobs collapse to one file,
+    and distinct entries can never clobber one another.
+    """
+    os.makedirs(cache_dir, exist_ok=True)
+    for entry in entries:
+        payload = _encode_entries(_CACHE_MAGIC, (entry,))
+        digest = hashlib.sha256(payload).hexdigest()
+        final = os.path.join(
+            cache_dir,
+            f"{entry.name}-{entry.version}-{digest}{_CACHE_ENTRY_SUFFIX}",
+        )
+        if os.path.exists(final):
+            continue
+        descriptor, temporary = tempfile.mkstemp(prefix=".publish-", dir=cache_dir)
+        try:
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(payload)
+            os.rename(temporary, final)
+        except BaseException:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+            raise
+
+
+def _commit_delivery_file(delivery_file, payload):
+    """Atomically create the delivery file, refusing to overwrite it."""
+    directory = os.path.dirname(delivery_file) or "."
+    descriptor, temporary = tempfile.mkstemp(prefix=".delivery-", dir=directory)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(payload)
+        # A hard link fails with FileExistsError when the target is taken, so
+        # a committed delivery file of another job is never replaced.
+        os.link(temporary, delivery_file)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+    os.unlink(temporary)
+
+
 class _BuildContext:
     """Run one closure's recipes, memoizing each package at most once.
 
@@ -1823,6 +2080,9 @@ class _BuildContext:
     obligations rather than merely a declared dependency loop.  ``memo`` maps a
     name to ``(final_bytes, reads)``; ``reads`` is the ordered sequence of
     ``(dependency_name, final_bytes)`` requests that produced it.
+    ``previous_entries`` maps a name to a tuple of candidate artifacts, tried
+    in order; candidates may come from one earlier bundle or from many
+    delivered jobs in a shared cache.
     """
 
     IN_PROGRESS = object()
@@ -1858,18 +2118,18 @@ class _BuildContext:
             return result
 
         recipe_id, build = self.recipes[name]
-        previous_entry = self.previous_entries.get(name)
-        if previous_entry is not None and name not in self.reuse_stack:
+        candidates = self.previous_entries.get(name, ())
+        if candidates and name not in self.reuse_stack:
             self.reuse_stack.append(name)
             try:
-                reusable = self.reusable(previous_entry, release, recipe_id)
+                for candidate in candidates:
+                    if self.reusable(candidate, release, recipe_id):
+                        result = (candidate.data, candidate.reads)
+                        self.memo[name] = result
+                        self.state[name] = "done"
+                        return result
             finally:
                 self.reuse_stack.pop()
-            if reusable:
-                result = (previous_entry.data, previous_entry.reads)
-                self.memo[name] = result
-                self.state[name] = "done"
-                return result
 
         self.state[name] = self.IN_PROGRESS
         self.stack.append(name)
@@ -1897,6 +2157,13 @@ class _BuildContext:
         direct = {need.name for need in release.dependencies}
         for name, value in entry.reads:
             if name not in direct:
+                return False
+            if self.state.get(name) is self.IN_PROGRESS:
+                # The dependency is being computed further up the stack, so
+                # its final bytes do not exist yet and the recorded value
+                # cannot be verified: this candidate is not reusable.  If the
+                # recipe genuinely reads the in-progress package, the real
+                # read cycle surfaces with its true path.
                 return False
             if self.final(name)[0] != value:
                 return False
@@ -2175,6 +2442,31 @@ class Runtime:
             {name: installed[name] for name in sorted(installed)}
         )
         return self.versions()
+
+    def install_compiled_file(self, catalog, roots, recipe_ids, delivery_file):
+        """Install a live closure from a self-contained delivery file.
+
+        The file carries only compiled artifacts — no cache directory, no
+        compiler, no paths — so it can be copied and renamed on its own.  The
+        live catalog still resolves the full closure on its own, and every
+        artifact must satisfy the same verification contract as
+        ``install_compiled``: versions, raw bytes, recipe ids, and recorded
+        reads must match the live materials, with no version downgrade and no
+        fallback to raw resources.  A readable but structurally damaged file
+        is rejected with ``ValueError``; media failures surface as
+        ``OSError``.  No failure changes the active environment.
+        """
+        ids = _validate_recipe_ids(recipe_ids)
+        path = _local_path(delivery_file, "delivery_file")
+        with open(path, "rb") as handle:
+            payload = handle.read()
+        entries = _decode_entries(payload, _DELIVERY_MAGIC)
+        artifacts = {}
+        for entry in entries:
+            if entry.name in artifacts:
+                raise ValueError(f"duplicate artifact for {entry.name!r}")
+            artifacts[entry.name] = entry
+        return self.install_compiled(catalog, roots, ids, CompiledBundle(artifacts))
 
     def read(self, package):
         return self._installed[package].resource
